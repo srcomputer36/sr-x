@@ -1,0 +1,3 @@
+forex/data/
+forex/**/__pycache__/
+.env
