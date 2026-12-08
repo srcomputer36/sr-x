@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
-"""Fetch forex candles from Twelve Data, compute indicators and log a signal.
+"""Fetch forex candles, compute indicators and log a rule-based signal.
+
+Providers:
+    yahoo       Yahoo Finance chart endpoint (no API key needed, default)
+    twelvedata  Twelve Data time_series endpoint (needs TWELVEDATA_API_KEY)
 
 No AI/LLM API is used. Only the Python standard library is required.
 
 Usage:
+    python3 fx_signal.py --provider yahoo --symbol EUR/USD --interval 1h
     export TWELVEDATA_API_KEY=your_key_here
-    python3 fx_signal.py --symbol EUR/USD --interval 1h
+    python3 fx_signal.py --provider twelvedata --symbol EUR/USD --interval 1h
 
 Signal rules (simple trend-following with an RSI filter, for illustration only):
     BUY  : SMA(fast) > SMA(slow) and RSI < 70
@@ -32,9 +37,32 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional, Sequence
 
-API_URL = "https://api.twelvedata.com/time_series"
+TWELVEDATA_URL = "https://api.twelvedata.com/time_series"
+YAHOO_URL = "https://query1.finance.yahoo.com/v8/finance/chart/{ticker}"
+USER_AGENT = "Mozilla/5.0 (fx_signal; +https://github.com/srcomputer36/sr-x)"
+
+# Twelve Data uses its own interval names. Map them to Yahoo's names.
+YAHOO_INTERVALS = {
+    "1min": "1m",
+    "5min": "5m",
+    "15min": "15m",
+    "30min": "30m",
+    "1h": "1h",
+    "1day": "1d",
+}
+# How much history to request from Yahoo for each interval.
+YAHOO_RANGES = {
+    "1m": "5d",  # Yahoo keeps 1m data for only about 7 days
+    "5m": "1mo",
+    "15m": "1mo",
+    "30m": "1mo",
+    "1h": "6mo",
+    "1d": "2y",
+}
+
 FIELDS = [
     "logged_at_utc",
+    "provider",
     "symbol",
     "interval",
     "candle_time",
@@ -49,24 +77,72 @@ log = logging.getLogger("fx_signal")
 
 
 class DataError(RuntimeError):
-    """Raised when the API returns an error or the data is unusable."""
+    """The provider failed or returned unusable data (exit code 1)."""
+
+
+class ConfigError(RuntimeError):
+    """Bad arguments or missing configuration (exit code 2)."""
 
 
 # --------------------------------------------------------------------------- #
-# Data fetching
+# HTTP helper
 # --------------------------------------------------------------------------- #
-def fetch_payload(
-    symbol: str,
-    interval: str,
-    outputsize: int,
-    api_key: str,
-    timeout: int = 20,
-    retries: int = 3,
-) -> dict:
-    """Call the Twelve Data time_series endpoint and return the parsed JSON.
+def _get_json(url: str, timeout: int = 20, retries: int = 3) -> dict:
+    """GET a URL and return parsed JSON. Retries network errors, 429 and 5xx.
 
-    The API key is never logged.
+    The URL may contain an API key, so it is never logged.
     """
+    headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
+    last_err: Optional[Exception] = None
+
+    for attempt in range(1, retries + 1):
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            if exc.code != 429 and exc.code < 500:
+                # Client errors such as 401, 403 or 404 will not succeed on retry.
+                raise DataError(f"HTTP {exc.code} from provider") from exc
+            last_err = exc
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+            last_err = exc
+
+        log.warning("request attempt %d/%d failed: %s", attempt, retries, last_err)
+        if attempt < retries:
+            time.sleep(2**attempt)
+
+    raise DataError(f"request failed after {retries} attempts: {last_err}")
+
+
+# --------------------------------------------------------------------------- #
+# Candle helpers
+# --------------------------------------------------------------------------- #
+def _make_candle(dt: str, o, h, l, c) -> dict:
+    return {
+        "datetime": dt,
+        "open": float(o),
+        "high": float(h),
+        "low": float(l),
+        "close": float(c),
+    }
+
+
+def _sorted_candles(candles: list[dict]) -> list[dict]:
+    if not candles:
+        raise DataError("provider returned no candles")
+    # Datetimes are "YYYY-MM-DD HH:MM:SS" in UTC, so string sorting is chronological.
+    candles.sort(key=lambda c: c["datetime"])
+    return candles
+
+
+# --------------------------------------------------------------------------- #
+# Providers
+# --------------------------------------------------------------------------- #
+def fetch_twelvedata(symbol: str, interval: str, outputsize: int, api_key: str) -> list[dict]:
+    if not api_key:
+        raise ConfigError("TWELVEDATA_API_KEY is not set")
+
     query = urllib.parse.urlencode(
         {
             "symbol": symbol,
@@ -76,52 +152,84 @@ def fetch_payload(
             "apikey": api_key,
         }
     )
-    url = f"{API_URL}?{query}"
-
-    last_err: Optional[Exception] = None
-    for attempt in range(1, retries + 1):
-        try:
-            with urllib.request.urlopen(url, timeout=timeout) as resp:
-                payload = json.loads(resp.read().decode("utf-8"))
-            break
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
-            last_err = exc
-            log.warning("request attempt %d/%d failed: %s", attempt, retries, exc)
-            if attempt < retries:
-                time.sleep(2**attempt)
-    else:
-        raise DataError(f"request failed after {retries} attempts: {last_err}")
+    payload = _get_json(f"{TWELVEDATA_URL}?{query}")
 
     if payload.get("status") == "error":
-        # Do not retry on API-level errors (bad key, bad symbol, rate limit, ...).
-        raise DataError(f"API error {payload.get('code')}: {payload.get('message')}")
-    return payload
+        raise DataError(f"Twelve Data error {payload.get('code')}: {payload.get('message')}")
 
-
-def parse_candles(payload: dict) -> list[dict]:
-    """Convert the API payload into a list of candles sorted oldest to newest."""
     values = payload.get("values")
     if not values:
-        raise DataError("response has no 'values'")
+        raise DataError("Twelve Data: response has no 'values'")
 
     candles = []
     for v in values:
         try:
-            candles.append(
-                {
-                    "datetime": v["datetime"],
-                    "open": float(v["open"]),
-                    "high": float(v["high"]),
-                    "low": float(v["low"]),
-                    "close": float(v["close"]),
-                }
-            )
+            candles.append(_make_candle(v["datetime"], v["open"], v["high"], v["low"], v["close"]))
         except (KeyError, ValueError, TypeError) as exc:
-            raise DataError(f"malformed candle {v!r}: {exc}") from exc
+            raise DataError(f"Twelve Data: malformed candle {v!r}: {exc}") from exc
+    return _sorted_candles(candles)
 
-    # Datetimes are "YYYY-MM-DD HH:MM:SS", so string sorting is chronological.
-    candles.sort(key=lambda c: c["datetime"])
-    return candles
+
+def fetch_yahoo(symbol: str, interval: str, range_: Optional[str] = None) -> list[dict]:
+    if interval not in YAHOO_INTERVALS:
+        raise ConfigError(
+            f"interval {interval!r} is not supported for Yahoo; "
+            f"choose one of {sorted(YAHOO_INTERVALS)}"
+        )
+    yahoo_interval = YAHOO_INTERVALS[interval]
+    yahoo_range = range_ or YAHOO_RANGES[yahoo_interval]
+
+    # Yahoo forex tickers look like EURUSD=X.
+    ticker = symbol.replace("/", "").upper() + "=X"
+    url = YAHOO_URL.format(ticker=urllib.parse.quote(ticker)) + "?" + urllib.parse.urlencode(
+        {"interval": yahoo_interval, "range": yahoo_range}
+    )
+    payload = _get_json(url)
+
+    chart = payload.get("chart") or {}
+    if chart.get("error"):
+        err = chart["error"]
+        raise DataError(f"Yahoo error: {err.get('description', err)}")
+
+    results = chart.get("result") or []
+    if not results:
+        raise DataError("Yahoo: response has no result (check the symbol)")
+
+    result = results[0]
+    timestamps = result.get("timestamp") or []
+    quote = ((result.get("indicators") or {}).get("quote") or [{}])[0]
+    opens = quote.get("open") or []
+    highs = quote.get("high") or []
+    lows = quote.get("low") or []
+    closes = quote.get("close") or []
+
+    candles = []
+    for i, ts in enumerate(timestamps):
+        try:
+            o, h, l, c = opens[i], highs[i], lows[i], closes[i]
+        except IndexError:
+            continue
+        if None in (o, h, l, c):
+            # Yahoo returns null for gaps, so skip those candles.
+            continue
+        dt = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        candles.append(_make_candle(dt, o, h, l, c))
+    return _sorted_candles(candles)
+
+
+def fetch_candles(
+    provider: str,
+    symbol: str,
+    interval: str,
+    outputsize: int,
+    yahoo_range: Optional[str],
+    api_key: str,
+) -> list[dict]:
+    if provider == "yahoo":
+        return fetch_yahoo(symbol, interval, yahoo_range)
+    if provider == "twelvedata":
+        return fetch_twelvedata(symbol, interval, outputsize, api_key)
+    raise ConfigError(f"unknown provider {provider!r}")
 
 
 # --------------------------------------------------------------------------- #
@@ -209,13 +317,16 @@ def _round(x: Optional[float]) -> Optional[float]:
     return None if x is None else round(x, 6)
 
 
-def already_logged(path: Path, symbol: str, interval: str, candle_time: str) -> bool:
+def already_logged(
+    path: Path, provider: str, symbol: str, interval: str, candle_time: str
+) -> bool:
     if not path.exists():
         return False
     with path.open(newline="") as f:
         for row in csv.DictReader(f):
             if (
-                row["symbol"] == symbol
+                row["provider"] == provider
+                and row["symbol"] == symbol
                 and row["interval"] == interval
                 and row["candle_time"] == candle_time
             ):
@@ -238,13 +349,27 @@ def append_row(path: Path, row: dict) -> None:
 # --------------------------------------------------------------------------- #
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Forex rule-based signal logger.")
-    p.add_argument("--symbol", default="EUR/USD", help="e.g. EUR/USD, GBP/USD, USD/BDT")
+    p.add_argument(
+        "--provider",
+        choices=["yahoo", "twelvedata"],
+        default="yahoo",
+        help="data source (default: yahoo, no API key needed)",
+    )
+    p.add_argument("--symbol", default="EUR/USD", help="e.g. EUR/USD, GBP/USD, USD/JPY")
     p.add_argument(
         "--interval",
         default="1h",
-        help="Twelve Data interval, e.g. 1min, 5min, 15min, 1h, 4h, 1day",
+        help="1min, 5min, 15min, 30min, 1h, 1day (Yahoo also accepts the same names)",
     )
-    p.add_argument("--outputsize", type=int, default=200, help="number of candles to fetch")
+    p.add_argument(
+        "--range",
+        dest="yahoo_range",
+        default=None,
+        help="Yahoo only: history length, e.g. 5d, 1mo, 6mo, 2y (default depends on interval)",
+    )
+    p.add_argument(
+        "--outputsize", type=int, default=200, help="Twelve Data only: number of candles"
+    )
     p.add_argument("--fast", type=int, default=20, help="fast SMA period")
     p.add_argument("--slow", type=int, default=50, help="slow SMA period")
     p.add_argument("--rsi-period", type=int, default=14)
@@ -271,31 +396,41 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         stream=sys.stderr,
     )
 
-    api_key = os.environ.get("TWELVEDATA_API_KEY", "").strip()
-    if not api_key:
-        log.error("TWELVEDATA_API_KEY is not set")
-        return 2
     if args.fast >= args.slow:
         log.error("--fast must be smaller than --slow")
         return 2
 
+    api_key = os.environ.get("TWELVEDATA_API_KEY", "").strip()
+
     try:
-        payload = fetch_payload(args.symbol, args.interval, args.outputsize, api_key)
-        candles = parse_candles(payload)
+        candles = fetch_candles(
+            args.provider,
+            args.symbol,
+            args.interval,
+            args.outputsize,
+            args.yahoo_range,
+            api_key,
+        )
         if not args.include_forming and len(candles) > 1:
             # The newest candle is usually still forming, so drop it by default.
             candles = candles[:-1]
         result = analyze(candles, args.fast, args.slow, args.rsi_period)
+    except ConfigError as exc:
+        log.error("%s", exc)
+        return 2
     except DataError as exc:
         log.error("%s", exc)
         return 1
 
-    if already_logged(args.out, args.symbol, args.interval, result["candle_time"]):
+    if already_logged(
+        args.out, args.provider, args.symbol, args.interval, result["candle_time"]
+    ):
         log.info("candle %s already logged, nothing to do", result["candle_time"])
         return 0
 
     row = {
         "logged_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+        "provider": args.provider,
         "symbol": args.symbol,
         "interval": args.interval,
         "candle_time": result["candle_time"],
@@ -307,7 +442,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     }
     append_row(args.out, row)
     log.info(
-        "%s %s @ %s close=%s signal=%s",
+        "%s %s %s @ %s close=%s signal=%s",
+        args.provider,
         args.symbol,
         args.interval,
         result["candle_time"],
